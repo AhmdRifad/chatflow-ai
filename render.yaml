@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: chatflow-ai
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      # Secrets: Render prompts for these on first deploy, they are never stored in git.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      # Server-side code execution is remote code execution on the host. Keep it off.
+      - key: ENABLE_CODE_EXEC
+        value: "false"
+      - key: RATE_LIMIT_PER_MIN
+        value: "20"

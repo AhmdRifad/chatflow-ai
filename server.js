@@ -8,11 +8,105 @@ import vm from 'vm';
 
 dotenv.config();
 
+// -----------------------------------------------------------------------------
+// DEPLOYMENT CONFIG
+// -----------------------------------------------------------------------------
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Server-side code execution is remote code execution on your host. It is ON for
+// local development and OFF in production unless you explicitly opt in.
+const ENABLE_CODE_EXEC =
+  process.env.ENABLE_CODE_EXEC !== undefined
+    ? process.env.ENABLE_CODE_EXEC === 'true'
+    : !IS_PROD;
+
+// Comma-separated list of browser origins allowed to call the API cross-origin.
+// Unset: allow all in development, same-origin only in production.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const CHAT_RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN) || 20;
+
+// Request size caps to limit cost and abuse
+const MAX_MESSAGES = 50;
+const MAX_MESSAGE_CHARS = 32000;
+const MAX_IMAGES = 4;
+
+// Simple in-memory fixed-window rate limiter (no extra dependency).
+// Fine for a single instance; use a shared store if you scale out.
+function createRateLimiter({ windowMs, max, skip }) {
+  const hits = new Map();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits) {
+      if (entry.resetAt <= now) hits.delete(key);
+    }
+  }, windowMs);
+  timer.unref();
+
+  return (req, res, next) => {
+    if (skip && skip(req)) return next();
+    const now = Date.now();
+    const key = req.ip || 'unknown';
+    let entry = hits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        error: `Too many requests. Please try again in ${retryAfter}s.`,
+      });
+    }
+    next();
+  };
+}
+
+// Requests that bring their own API key cost the operator nothing, so they are
+// not throttled against the server's keys.
+const usesOwnKey = (req) =>
+  Boolean(req.headers['x-gemini-key'] || req.headers['x-groq-key']);
+
+const chatLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: CHAT_RATE_LIMIT,
+  skip: usesOwnKey,
+});
+const verifyLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 10 });
+const runCodeLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 10 });
+
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+// Render, Railway and most hosts sit behind a proxy; this makes req.ip the real client.
+if (IS_PROD) app.set('trust proxy', 1);
+
+app.use(
+  cors(
+    ALLOWED_ORIGINS.length > 0
+      ? { origin: ALLOWED_ORIGINS }
+      : IS_PROD
+        ? { origin: false }
+        : undefined
+  )
+);
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.use(express.static('public'));
+
+app.use('/api/chat', chatLimiter);
+app.use('/api/compare', chatLimiter);
+app.use('/api/verify-keys', verifyLimiter);
+app.use('/api/run-code', runCodeLimiter);
 
 // Supported models registry
 const AVAILABLE_MODELS = [
@@ -157,6 +251,7 @@ app.get('/api/health', (req, res) => {
       gemini: { configured: hasGemini },
       groq: { configured: hasGroq },
     },
+    codeExecution: ENABLE_CODE_EXEC,
   });
 });
 
@@ -240,6 +335,16 @@ app.post('/api/chat', async (req, res) => {
       chatHistory = [{ role: 'user', text: String(message) }];
     } else {
       return res.status(400).json({ error: 'Message or messages array is required.' });
+    }
+
+    if (chatHistory.length > MAX_MESSAGES) {
+      return res.status(400).json({ error: `Too many messages (max ${MAX_MESSAGES}).` });
+    }
+    if (chatHistory.some((m) => typeof m?.text === 'string' && m.text.length > MAX_MESSAGE_CHARS)) {
+      return res.status(400).json({ error: `A message is too long (max ${MAX_MESSAGE_CHARS} characters).` });
+    }
+    if (Array.isArray(images) && images.length > MAX_IMAGES) {
+      return res.status(400).json({ error: `Too many images (max ${MAX_IMAGES}).` });
     }
 
     const latestUserItem = [...chatHistory].reverse().find((m) => m.role === 'user');
@@ -604,6 +709,14 @@ app.post('/api/compare', async (req, res) => {
 
 // Studio Code Execution Endpoint: Runs Python and JavaScript in a safe sandbox
 app.post('/api/run-code', async (req, res) => {
+  if (!ENABLE_CODE_EXEC) {
+    return res.status(403).json({
+      success: false,
+      error: 'Server-side code execution is disabled on this deployment.',
+      output: 'Server-side code execution is disabled on this deployment.',
+    });
+  }
+
   const { code, language = 'python' } = req.body;
 
   if (typeof code !== 'string') {
@@ -731,8 +844,9 @@ app.post('/api/run-code', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`ChatFlow AI Server running at http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`ChatFlow AI Server running on port ${PORT} (${IS_PROD ? 'production' : 'development'})`);
+  console.log(`- Code execution: ${ENABLE_CODE_EXEC ? 'ENABLED' : 'disabled'}`);
   console.log(`- Gemini API: ${process.env.GEMINI_API_KEY ? 'Configured' : 'Missing (In-app key or demo mode active)'}`);
   console.log(`- Groq API: ${process.env.GROQ_API_KEY ? 'Configured' : 'Missing (In-app key or demo mode active)'}`);
 });

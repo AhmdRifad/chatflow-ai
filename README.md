@@ -85,14 +85,31 @@ PORT=3000
 
 ## 🌐 Deploy to Render, Railway, or VPS
 
+The Express server serves both the website (`public/`) and the API, so deploy it as **one web service**. GitHub Pages cannot run the backend, so the Pages site only works for the static page, not for live chat.
+
+### Render (one-click blueprint)
+
 1. Push your repository to GitHub.
-2. In **Render** or **Railway**, create a new Web Service pointing to your repository.
-3. Set Build Command: `npm install`
-4. Set Start Command: `npm start`
-5. In Environment Variables, set:
-   - `GEMINI_API_KEY`: *(your Gemini key)*
-   - `GROQ_API_KEY`: *(your Groq key)*
-6. Deploy and access your live URL!
+2. In Render, choose **New → Blueprint** and select this repository. Render reads `render.yaml`.
+3. When prompted, enter `GEMINI_API_KEY` and `GROQ_API_KEY`.
+4. Deploy. The health check is `/api/health`; your live URL appears when it finishes.
+
+On Render's free plan the service sleeps after inactivity, so the first request after a pause can take about a minute.
+
+### Railway or a VPS
+
+1. Create a Web Service pointing to your repository.
+2. Build command: `npm ci` — Start command: `npm start`
+3. Set `NODE_ENV=production`, `GEMINI_API_KEY` and `GROQ_API_KEY`.
+
+### Production settings
+
+| Variable | Purpose | Default |
+| :--- | :--- | :--- |
+| `NODE_ENV` | `production` enables proxy trust and stricter defaults | unset |
+| `ENABLE_CODE_EXEC` | Allow `/api/run-code` to run Python/JS on the server | on in dev, **off in production** |
+| `RATE_LIMIT_PER_MIN` | Per-IP limit for requests using the server's own API keys | `20` |
+| `ALLOWED_ORIGINS` | Browser origins allowed to call the API cross-origin | none in production |
 
 ---
 
@@ -116,4 +133,5 @@ chatflow-ai/
 ## 🛡️ Security & Privacy
 - API keys configured in `.env` remain server-side and are never leaked to public client bundles.
 - In-browser API keys are stored only in your private browser `localStorage` and sent over HTTPS headers.
-- Python and Node execution occurs within restricted sandboxes with execution timeouts and safety guardrails.
+- Server-side code execution is disabled by default in production because it runs code on your host. Only enable it for private, trusted use.
+- Requests that use the server's API keys are rate limited per IP, and request sizes are capped.
